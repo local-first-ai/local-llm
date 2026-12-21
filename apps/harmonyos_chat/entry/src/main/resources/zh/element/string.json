@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "使用奶包在本机离线聊天"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "离线聊天"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "奶包"
+    },
+    {
+      "name": "microphone_reason",
+      "value": "轻点麦克风后，奶包会在本机将语音转成文字。"
+    }
+  ]
+}

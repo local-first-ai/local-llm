@@ -1,0 +1,128 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "precision": "S4 + I8 PLE",
+  "target_platform": "kirin9050",
+  "compiled_npu_graphs": [
+    {
+      "filename": "q4-prefill-resident-s256.msl",
+      "bytes": 1133668,
+      "sha256": "8140f86d2bd82ef8982d2c4b7f7878b526c6d11b361f0fd1cf8b8739173c1764",
+      "tracked_in_git": false
+    },
+    {
+      "filename": "q4-mega-s4-240.msl",
+      "bytes": 92826,
+      "sha256": "6f01eeb19908bdca54f3dd8ad98a93e074f7715f78b11dc4bb4dd9d9a5d3cde1",
+      "tracked_in_git": false
+    },
+    {
+      "filename": "q4-ranked-v1.msl",
+      "bytes": 3271061,
+      "sha256": "3a2ed4bfcb16480a9d99f1c11934b1e2a693d47d9430f589b94607321f849b1c",
+      "tracked_in_git": false
+    },
+    {
+      "filename": "q4-dflash-whole-240-les.msl",
+      "bytes": 3270322,
+      "sha256": "820463544e1192c2fbb13216e0e7879a73ae09868c5bea2954ed5460b0dfbfb5",
+      "tracked_in_git": false
+    },
+    {
+      "filename": "q4-count-v1.msl",
+      "bytes": 3273660,
+      "sha256": "d994f1663359075a11dd5245125d147d9239609274e9606514c69aea3400023f",
+      "tracked_in_git": false,
+      "optional": true
+    },
+    {
+      "filename": "q4-decode-v1.msl",
+      "bytes": 2881271,
+      "sha256": "f75ed780dc6e0af21da3276eb2cd8542f8b2c2e70a321a34a6c03f169326ad22",
+      "tracked_in_git": false
+    },
+    {
+      "filename": "q4-context-32768-v3.msl",
+      "bytes": 3304090,
+      "sha256": "3df782d680034241efaed1a4fc764fbd1a950f973837bd620853ce87ec8c550e",
+      "tracked_in_git": false,
+      "optional": true
+    }
+  ],
+  "reproducible_weight_assets": [
+    {
+      "filename": "q4-experts-s4-l510.bin",
+      "bytes": 16609443840,
+      "producer": "models/qwen4_35b_a3b/export/export_q4_experts.py",
+      "tracked_in_git": false
+    },
+    {
+      "filename": "q4-ple-i8.bin",
+      "bytes": 20800465920,
+      "producer": "models/qwen4_35b_a3b/export/export_q4_ple_embed_head.py",
+      "tracked_in_git": false
+    },
+    {
+      "filename": "q4-resident-l510.bin",
+      "bytes": 1156755584,
+      "producer": "models/qwen4_35b_a3b/export/export_q4_resident.py",
+      "tracked_in_git": false,
+      "sha256": "b6b46d4fa4e1f3a9ce8b9a4494592605a86409381ac9ba198e495954b2c0d7cd"
+    },
+    {
+      "filename": "q4-embed-bf16.bin",
+      "bytes": 1017118720,
+      "producer": "models/qwen4_35b_a3b/export/export_q4_ple_embed_head.py",
+      "tracked_in_git": false,
+      "sha256": "41b6777e2a8fa54ce5ba8b9884b61841a76184cc5d9e5c68cbc62f4036f53bb2"
+    },
+    {
+      "filename": "q4-ple-proj.bin",
+      "bytes": 21242160,
+      "producer": "models/qwen4_35b_a3b/export/export_q4_ple_embed_head.py",
+      "tracked_in_git": false,
+      "sha256": "36626a6c225147ac0e1ff99e822b70e1983f086c1e581115973808d448abf114"
+    },
+    {
+      "filename": "q4-lmhead-w4-i8mm.bin",
+      "bytes": 270172416,
+      "producer": "models/qwen4_35b_a3b/export/export_q4_ple_embed_head.py",
+      "tracked_in_git": false,
+      "sha256": "bfccf35ccac1f1f769cc11f71d9207e9908e4f2704307eed162bd1b2684103e0"
+    },
+    {
+      "filename": "q4-lmhead-xnor1b.bin",
+      "bytes": 64066624,
+      "producer": "models/qwen4_35b_a3b/export/export_q4_lmhead_xnor1b.py",
+      "tracked_in_git": false,
+      "sha256": "b462d67b8439f3d9db87821ecf65297c0d20777ffcc610dbcd4a9dbba9d1092f"
+    },
+    {
+      "filename": "q4-dflash2-w4-i8mm.bin",
+      "bytes": 138577984,
+      "producer": "models/qwen4_35b_a3b/export/export_q4_dflash2.py",
+      "tracked_in_git": false,
+      "sha256": "ae75f7d777298207d8af589c7ab73cba80c6a6304ae70d76fd5266d2ea9a824d"
+    },
+    {
+      "filename": "q4-dflash2-codebooks.bin",
+      "bytes": 129126464,
+      "producer": "models/qwen4_35b_a3b/export/export_q4_dflash2.py",
+      "tracked_in_git": false,
+      "sha256": "5e6994bf4477951ab4c67fc89bbf860f855239c1bab0332f4971f79040ea3ee0"
+    },
+    {
+      "filename": "q4-predictors-v2-i8.bin",
+      "bytes": 75890224,
+      "producer": "models/qwen4_35b_a3b/train/train_q4_predictors_v2.py",
+      "tracked_in_git": false,
+      "sha256": "60bdf45cea41f1c0e17f75c25e889fa79a32c73b613a16fb99ffcc3850259e39"
+    },
+    {
+      "filename": "q4-dflash2-qat-v2-w4-i8mm.bin",
+      "bytes": 138577984,
+      "producer": "models/qwen4_35b_a3b/train/train_dflash2_qat_v2.py",
+      "tracked_in_git": false,
+      "sha256": "0b98a4025f384e0a5812f534659dc1792794f3c77fb3ca3eb748f485b96abffe"
+    }
+  ]
+}

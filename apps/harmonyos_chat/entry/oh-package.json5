@@ -1,0 +1,12 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "naibao offline chat for HarmonyOS",
+  "main": "",
+  "author": "",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "librecognition_napi.so": "file:./types/librecognition_napi",
+    "libqwen4_napi.so": "file:./types/libqwen4_napi"
+  }
+}

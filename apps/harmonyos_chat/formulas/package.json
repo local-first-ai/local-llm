@@ -1,0 +1,8 @@
+{
+  "name": "local-llm-math",
+  "private": true,
+  "dependencies": {
+    "esbuild": "0.25.12",
+    "mathjax-full": "3.2.2"
+  }
+}

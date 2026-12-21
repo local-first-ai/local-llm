@@ -1,0 +1,6 @@
+{
+  "name": "libqwen4_napi.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Native N-API bridge for Qwen4-35B-A3B 4-bit HarmonyOS runtime"
+}

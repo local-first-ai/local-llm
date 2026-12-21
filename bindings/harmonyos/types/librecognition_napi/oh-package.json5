@@ -1,0 +1,6 @@
+{
+  "name": "librecognition_napi.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "On-device speech and scanned page recognition"
+}

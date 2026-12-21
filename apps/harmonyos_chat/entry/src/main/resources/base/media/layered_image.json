@@ -1,0 +1,6 @@
+{
+  "layered-image": {
+    "background": "$media:naibao_back",
+    "foreground": "$media:naibao_front"
+  }
+}

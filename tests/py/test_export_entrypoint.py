@@ -1,0 +1,707 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Tests for the one-click export entry point (``export/local_llm_export.py``).
+
+The flat export scripts live in the ``export/`` tree; tests import them by file
+path.  The heavy pipeline steps (skeleton export / omg / mspacker) require a DDK
+environment and a real model, so only the pure interface logic is exercised here.
+"""
+
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from models.qwen3_vl_embedding.export_helpers import embedding_input_shapes, parse_vision_image_size
+
+
+_EXPORT_DIR = Path(__file__).resolve().parents[2] / "export"
+
+
+@pytest.fixture(scope="module", name="export_module")
+def export_module_fixture():
+    """Load the export entry point module from export/ by file path."""
+    spec = importlib.util.spec_from_file_location(
+        "local_llm_export", str(_EXPORT_DIR / "local_llm_export.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_detect_model_kind(export_module,  # pylint: disable=redefined-outer-name
+    tmp_path):
+    """Model-kind detection: HF dir, GGUF file and unknown are distinct."""
+    hf_dir = tmp_path / "model_dir"
+    hf_dir.mkdir()
+    gguf = tmp_path / "model.gguf"
+    gguf.write_text("")
+    txt = tmp_path / "model.txt"
+    txt.write_text("")
+
+    assert export_module.detect_model_kind(str(hf_dir)) == "hf"
+    assert export_module.detect_model_kind(str(gguf)) == "gguf"
+
+    with pytest.raises(ValueError):
+        export_module.detect_model_kind(str(txt))
+    with pytest.raises(ValueError):
+        export_module.detect_model_kind(str(tmp_path / "missing"))
+
+
+def test_detect_model_type_hf(export_module,  # pylint: disable=redefined-outer-name
+    tmp_path):
+    """An HF dir with config.json reports model type from its arch name."""
+    hf_dir = tmp_path / "model_dir"
+    hf_dir.mkdir()
+    (hf_dir / "config.json").write_text(
+        '{"model_type": "qwen2", "num_hidden_layers": 24}'
+    )
+    assert export_module.detect_model_type(str(hf_dir)) == ("qwen2_5", 24)
+
+    (hf_dir / "config.json").write_text(
+        '{"model_type": "qwen2", "num_hidden_layers": 36}'
+    )
+    assert export_module.detect_model_type(str(hf_dir)) == ("qwen2_5", 36)
+
+    (hf_dir / "config.json").write_text(
+        '{"model_type": "llama", "num_hidden_layers": 24}'
+    )
+    with pytest.raises(ValueError, match="unsupported model architecture"):
+        export_module.detect_model_type(str(hf_dir))
+
+    (hf_dir / "config.json").write_text(
+        '{"model_type": "qwen3", "num_hidden_layers": 8}'
+    )
+    assert export_module.detect_model_type(str(hf_dir)) == ("qwen3", 8)
+
+    (hf_dir / "config.json").write_text(
+        '{"model_type": "qwen3", "num_hidden_layers": 28}'
+    )
+    assert export_module.detect_model_type(str(hf_dir)) == ("qwen3", 28)
+
+    (hf_dir / "config.json").write_text(
+        '{"model_type": "qwen3", "num_hidden_layers": 36}'
+    )
+    assert export_module.detect_model_type(str(hf_dir)) == ("qwen3", 36)
+
+    (hf_dir / "config.json").write_text(
+        '{"model_type": "qwen3", "num_hidden_layers": 12}'
+    )
+    with pytest.raises(ValueError, match="unsupported model size"):
+        export_module.detect_model_type(str(hf_dir))
+
+
+@pytest.mark.parametrize("source_type", ["F16", "BF16", "Q4_0"])
+def test_s16s4_source_types(export_module, tmp_path, monkeypatch, source_type):
+    """Accept original floating weights and reject a second lossy quantization."""
+    import gguf
+    model = tmp_path / "model.gguf"
+    model.touch()
+    tensors = [SimpleNamespace(name=f"blk.0.{projection}.weight",
+                               tensor_type=getattr(gguf.GGMLQuantizationType, source_type))
+               for projection in ("attn_q", "attn_k", "attn_v", "attn_output",
+                                  "ffn_gate", "ffn_up", "ffn_down")]
+    monkeypatch.setattr(gguf, "GGUFReader", lambda path: SimpleNamespace(tensors=tensors))
+    if source_type == "Q4_0":
+        with pytest.raises(ValueError, match="original F16/BF16"):
+            export_module.validate_s16s4_source(str(model), 1)
+    else:
+        export_module.validate_s16s4_source(str(model), 1)
+
+
+def test_qwen3_structural_validation(export_module):  # pylint: disable=redefined-outer-name
+    """Both supported sizes use structural validation rather than MiniMind dimensions."""
+    qwen3_cls = export_module.export_qwen3.__globals__["Qwen3Onnx"]
+
+    def valid_config(layers):
+        return SimpleNamespace(
+            model_type="qwen3",
+            num_hidden_layers=layers,
+            hidden_act="silu",
+            use_sliding_window=False,
+            num_experts=0,
+            tie_word_embeddings=True,
+        )
+
+    for layers in (8, 36):
+        exporter = qwen3_cls()
+        exporter.config = valid_config(layers)
+        exporter._validate_config()  # pylint: disable=protected-access
+
+    invalid = valid_config(36)
+    invalid.num_experts = 8
+    exporter.config = invalid
+    with pytest.raises(ValueError, match="MoE"):
+        exporter._validate_config()  # pylint: disable=protected-access
+
+    invalid = valid_config(36)
+    invalid.tie_word_embeddings = False
+    exporter.config = invalid
+    with pytest.raises(ValueError, match="tied"):
+        exporter._validate_config()  # pylint: disable=protected-access
+
+
+def test_qwen3_hf_load_disables_remote_code(export_module, monkeypatch, tmp_path):  # pylint: disable=redefined-outer-name
+    """HF-directory loading uses the built-in transformers Qwen3 implementation."""
+    qwen3_globals = export_module.export_qwen3.__globals__
+    qwen3_cls = qwen3_globals["Qwen3Onnx"]
+    calls = {}
+    config = SimpleNamespace(
+        model_type="qwen3",
+        num_hidden_layers=8,
+        hidden_act="silu",
+        use_sliding_window=False,
+        num_experts=0,
+        tie_word_embeddings=True,
+        hidden_size=2560,
+        num_key_value_heads=8,
+    )
+
+    class FakeModel:
+        def __init__(self, model_config):
+            self.config = model_config
+
+        def eval(self):
+            return self
+
+    def load_config(path, **kwargs):
+        del path
+        calls["config"] = kwargs
+        return config
+
+    def load_model(path, **kwargs):
+        del path
+        calls["model"] = kwargs
+        return FakeModel(kwargs["config"])
+
+    monkeypatch.setattr(qwen3_globals["AutoConfig"], "from_pretrained", load_config)
+    monkeypatch.setattr(qwen3_globals["AutoModelForCausalLM"], "from_pretrained", load_model)
+    monkeypatch.setattr(qwen3_globals["AutoTokenizer"], "from_pretrained", lambda path: object())
+
+    qwen3_cls().load(str(tmp_path), layers=36)
+    assert calls["config"]["trust_remote_code"] is False
+    assert calls["model"]["trust_remote_code"] is False
+    assert config.num_hidden_layers == 36
+
+
+@pytest.mark.parametrize("case", [
+    (family, layers, kind, quant_type)
+    for family, layers, quant_types in [
+        ("qwen3", 8, ("q4_0", "s16s4")),
+        ("qwen3", 36, ("q4_0", "s16s4")),
+        ("qwen2_5", 24, ("q4_0", "q3_0")),
+        ("minicpm", 40, ("q4_0",)),
+    ]
+    for kind in ("gguf", "hf")
+    for quant_type in quant_types
+])
+def test_model_quantization_pipeline(export_module, monkeypatch, tmp_path, case):  # pylint: disable=redefined-outer-name
+    """The selected mode controls export, weight injection and package metadata."""
+    family, layers, kind, quant_type = case
+    quant = export_module.QuantType(quant_type)
+    embedding_quant = export_module.QuantType.Q4_0 if quant_type == "q3_0" else quant
+    model_info = export_module.MODEL_TYPES[family]
+    calls = {}
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    def fake_exporter(**kwargs):
+        calls["export_layers"] = kwargs["layers"]
+        calls["decoder_quant"] = kwargs["decoder_quant"]
+        calls["embedding_quant"] = kwargs["embedding_quant"]
+        (work_dir / model_info["quant_name" if quant else "onnx_name"]).write_bytes(b"onnx")
+        (work_dir / "architecture.json").write_text(json.dumps({"vocab_size": 128, "hidden_size": 128}))
+        config_path = work_dir / "export_config.json"
+        config_path.write_text(json.dumps({"npu": {"embedding_format":
+            "S16S4" if quant_type == "s16s4" else "W4A16"}}))
+        return str(config_path)
+
+    def fake_loader(**kwargs):
+        calls["loader_layers"] = kwargs["layers"]
+
+    def fake_compile(**kwargs):
+        calls["onnx_path"] = kwargs["onnx_path"]
+        calls["compile_quant"] = kwargs["embedding_quant"]
+        calls["platform"] = kwargs["platform"]
+        calls["save_external_weights"] = kwargs["save_external_weights"]
+        output_dir = work_dir / "model"
+        output_dir.mkdir()
+        path = output_dir / "model.omc"
+        path.write_bytes(b"omc")
+        (output_dir / "SubGraph_0.weight").write_bytes(b"external-weights")
+        return str(path)
+
+    def fake_tokenizer(**_kwargs):
+        tokenizer_dir = work_dir / "tokenizer"
+        tokenizer_dir.mkdir()
+        (tokenizer_dir / "generation_policy.json").write_text("{}")
+        vocab = tokenizer_dir / "vocab.bin"
+        vocab.write_bytes(b"vocab")
+        return str(vocab)
+
+    monkeypatch.setattr(export_module, "detect_model_kind", lambda _model: kind)
+    monkeypatch.setattr(export_module, "detect_model_type", lambda _model: (family, layers))
+    monkeypatch.setattr(export_module, "open_gguf_reader", lambda _model: object())
+    monkeypatch.setattr(export_module, "detect_gguf_quantization", lambda _reader: (quant, embedding_quant))
+    monkeypatch.setitem(model_info, "exporter", fake_exporter)
+    if family == "qwen2_5":
+        monkeypatch.setitem(model_info, "validate_source", lambda *_: None)
+    monkeypatch.setitem(model_info, "gguf_loader", fake_loader)
+    monkeypatch.setattr(export_module, "compile_omc", fake_compile)
+    monkeypatch.setattr(export_module, "export_tokenizer", fake_tokenizer)
+    def fake_pack(request):
+        calls["package_name"] = request.package_name
+        calls["architecture"] = request.architecture
+        calls["npu_config"] = request.npu_config
+        calls["embedding_path"] = request.embedding_path
+        calls["external_weight_path"] = request.external_weight_path
+        return request.output_path
+
+    monkeypatch.setattr(export_module, "build_single_file_msl", fake_pack)
+
+    args = SimpleNamespace(
+        model="model.gguf",
+        output=str(tmp_path / "custom-output.msl"),
+        max_length=1024,
+        chunk_size=64,
+        target="kirin9030" if quant_type == "s16s4" else "kirin9020",
+        quant_type=quant_type,
+    )
+    assert export_module.run_pipeline(args, str(work_dir)) == args.output
+    assert calls["export_layers"] == layers
+    assert calls["decoder_quant"] == quant
+    assert calls["embedding_quant"] == embedding_quant
+    inject_gguf = quant_type in ("q4_0", "q3_0") and kind == "gguf"
+    assert calls.get("loader_layers") == (layers if inject_gguf else None)
+    assert calls["compile_quant"] == embedding_quant
+    assert calls["onnx_path"] == str(work_dir / model_info["gguf_name" if inject_gguf else "quant_name"])
+    assert calls["embedding_path"] == str(work_dir / ("embedding_weight.bin" if inject_gguf else "embedding_quant.bin"))
+    assert calls["npu_config"]["embedding_format"] == ("S16S4" if quant_type == "s16s4" else "W4A16")
+    assert calls["npu_config"]["scale_gp_size"] == (128 if quant_type == "s16s4" else 32)
+    assert "activation_scale" not in calls["npu_config"]
+    assert calls["package_name"] == "custom-output"
+    assert calls["architecture"]["name"] == model_info["model_name"]
+    assert calls["npu_config"].get("q4_0_weight_layout") == (
+        "q4_0_nzf_compact_phase4" if quant_type in ("q4_0", "q3_0") else None
+    )
+    assert calls["platform"] == args.target
+    assert calls["save_external_weights"] == (family in ("qwen3", "qwen2_5"))
+
+
+
+@pytest.mark.parametrize("names,detail", [
+    ({"model_name": "model"}, "missing=['gguf_name', 'onnx_name', 'quant_name'], unexpected=[]"),
+    ({"onnx_name": "a", "quant_name": "b", "gguf_name": "c", "model_name": "d", "exporter": "e"},
+     "missing=[], unexpected=['exporter']"),
+    (None, "NoneType"),
+    ({"onnx_name": None, "quant_name": "b", "gguf_name": "c", "model_name": "d"}, "onnx_name"),
+    ({"onnx_name": "a", "quant_name": "", "gguf_name": "c", "model_name": "d"}, "quant_name"),
+])
+def test_qwen2_invalid_resolved_names(export_module, monkeypatch, tmp_path, names, detail):
+    """Reject invalid hook results before invoking the exporter."""
+    mt = export_module.MODEL_TYPES["qwen2_5"]
+    calls = []
+    monkeypatch.setattr(export_module, "detect_model_kind", lambda _: "hf")
+    monkeypatch.setattr(export_module, "detect_model_type", lambda _: ("qwen2_5", 28))
+    monkeypatch.setitem(mt, "validate_source", lambda *_: None)
+    monkeypatch.setitem(mt, "resolve_names", lambda _: names)
+    monkeypatch.setitem(mt, "exporter", lambda **kwargs: calls.append(kwargs))
+    with pytest.raises(ValueError) as error:
+        export_module.run_pipeline(SimpleNamespace(model="model"), str(tmp_path))
+    assert "qwen2_5" in str(error.value) and "resolve_names" in str(error.value)
+    assert detail in str(error.value)
+    assert not calls
+
+
+def test_qwen2_resolve_names_exception(export_module, monkeypatch, tmp_path):
+    """Preserve hook exceptions as causes before invoking the exporter."""
+    mt = export_module.MODEL_TYPES["qwen2_5"]
+    calls = []
+    original = RuntimeError("hook error")
+
+    def fail_hook(path):
+        raise original
+
+    monkeypatch.setattr(export_module, "detect_model_kind", lambda _: "hf")
+    monkeypatch.setattr(export_module, "detect_model_type", lambda _: ("qwen2_5", 28))
+    monkeypatch.setitem(mt, "validate_source", lambda *_: None)
+    monkeypatch.setitem(mt, "resolve_names", fail_hook)
+    monkeypatch.setitem(mt, "exporter", lambda **kwargs: calls.append(kwargs))
+    with pytest.raises(ValueError) as error:
+        export_module.run_pipeline(SimpleNamespace(model="model"), str(tmp_path))
+    assert "qwen2_5" in str(error.value) and "resolve_names" in str(error.value)
+    assert error.value.__cause__ is original
+    assert not calls
+
+
+@pytest.mark.parametrize("layers", [1, 28])
+def test_qwen2_resolved_names_pipeline(export_module, monkeypatch, tmp_path, layers):
+    """Hooks override names per invocation without changing the family defaults."""
+    mt = export_module.MODEL_TYPES["qwen2_5"]
+    names = {"onnx_name": "qwen2_5_1b5.onnx", "quant_name": "qwen2_5_1b5_quant.onnx",
+             "gguf_name": "qwen2_5_1b5_gguf.onnx", "model_name": "qwen2.5-1.5b"}
+    calls = {}
+
+    def fake_exporter(**kwargs):
+        calls.update(kwargs)
+        (tmp_path / names["quant_name"]).touch()
+        (tmp_path / "architecture.json").write_text("{}")
+        config = tmp_path / "config.json"
+        config.write_text('{"npu": {}}')
+        return str(config)
+
+    def fake_compile(**kwargs):
+        calls["compiled"] = kwargs["onnx_path"]
+        (tmp_path / "SubGraph_0.weight").touch()
+        return str(tmp_path / "model.omc")
+
+    def fake_tokenizer(**kwargs):
+        path = Path(kwargs["output_dir"])
+        path.mkdir()
+        (path / "generation_policy.json").write_text("{}")
+        return str(path / "vocab.bin")
+
+    monkeypatch.setattr(export_module, "detect_model_kind", lambda _: "hf")
+    monkeypatch.setattr(export_module, "detect_model_type", lambda _: ("qwen2_5", layers))
+    monkeypatch.setitem(mt, "exporter", fake_exporter)
+    monkeypatch.setitem(mt, "validate_source", lambda path, count: calls.update(source=(path, count)))
+    monkeypatch.setitem(mt, "resolve_names", lambda _: names)
+    original = dict(mt)
+    monkeypatch.setattr(export_module, "compile_omc", fake_compile)
+    monkeypatch.setattr(export_module, "export_tokenizer", fake_tokenizer)
+    monkeypatch.setattr(export_module, "build_single_file_msl", lambda request: request.output_path)
+    args = SimpleNamespace(model="model", output=str(tmp_path / "out.msl"), max_length=1024,
+                           chunk_size=64, target="kirin9020", quant_type="q4_0")
+    assert export_module.run_pipeline(args, str(tmp_path)) == args.output
+    assert calls["source"] == ("model", layers)
+    assert calls["layers"] == layers
+    assert calls["onnx_name"] == names["onnx_name"]
+    assert calls["model_name"] == names["model_name"]
+    assert calls["compiled"] == str(tmp_path / names["quant_name"])
+    assert mt == original
+
+
+@pytest.mark.parametrize("dirname,onnx_name,model_name,quant_name", [
+    ("ms-model", "qwen2_5.onnx", "qwen2.5", "qwen2_5_quant.onnx"),
+    ("Qwen2.5-1.5B-Instruct", "qwen2_5_1b5.onnx", "qwen2.5-1.5b", "qwen2_5_1b5_quant.onnx"),
+])
+def test_qwen2_real_names_pipeline(export_module, monkeypatch, tmp_path, dirname, onnx_name, model_name, quant_name):
+    """The real name resolver drives exporter and compiler names from the path."""
+    model = tmp_path / dirname
+    model.mkdir()
+    calls = {}
+    mt = export_module.MODEL_TYPES["qwen2_5"]
+
+    def fake_exporter(**kwargs):
+        calls.update(kwargs)
+        (tmp_path / (Path(kwargs["onnx_name"]).stem + "_quant.onnx")).touch()
+        (tmp_path / "architecture.json").write_text("{}")
+        config = tmp_path / "config.json"
+        config.write_text('{"npu": {}}')
+        return str(config)
+
+    def fake_compile(**kwargs):
+        calls["compiled"] = kwargs["onnx_path"]
+        (tmp_path / "SubGraph_0.weight").touch()
+        return str(tmp_path / "model.omc")
+
+    def fake_tokenizer(**kwargs):
+        path = Path(kwargs["output_dir"])
+        path.mkdir()
+        (path / "generation_policy.json").write_text("{}")
+        return str(path / "vocab.bin")
+
+    monkeypatch.setattr(export_module, "detect_model_kind", lambda _: "hf")
+    monkeypatch.setattr(export_module, "detect_model_type", lambda _: ("qwen2_5", 1))
+    monkeypatch.setitem(mt, "exporter", fake_exporter)
+    monkeypatch.setitem(mt, "validate_source", lambda *_: None)
+    monkeypatch.setattr(export_module, "compile_omc", fake_compile)
+    monkeypatch.setattr(export_module, "export_tokenizer", fake_tokenizer)
+    monkeypatch.setattr(export_module, "build_single_file_msl", lambda request: request.output_path)
+    args = SimpleNamespace(model=str(model), output=str(tmp_path / "out.msl"), max_length=1024,
+                           chunk_size=64, target="kirin9020", quant_type="q4_0")
+    assert export_module.run_pipeline(args, str(tmp_path)) == args.output
+    assert calls["onnx_name"] == onnx_name
+    assert calls["model_name"] == model_name
+    assert calls["compiled"] == str(tmp_path / quant_name)
+
+
+@pytest.mark.parametrize("layers", [28, 30])
+def test_qwen2_arbitrary_layers(export_module, tmp_path, layers):
+    """Qwen2 layer counts are checked against weights rather than a whitelist."""
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen2", "num_hidden_layers": layers}))
+    assert export_module.detect_model_type(str(tmp_path)) == ("qwen2_5", layers)
+
+
+def test_external_weight_policy_preserves_qwen_families(export_module):  # pylint: disable=redefined-outer-name
+    """Every supported Qwen size preserves external decoder weights."""
+    qwen3 = export_module.MODEL_TYPES["qwen3"]
+    qwen2_5 = export_module.MODEL_TYPES["qwen2_5"]
+
+    assert qwen3["external_weights"] is True
+    assert qwen2_5["external_weights"] is True
+
+
+def test_qwen2_neutral_artifact_names(export_module):
+    """The registry exposes all four neutral defaults."""
+    from models.qwen2_5.qwen2_5_exporter import QWEN2_5_NEUTRAL_NAMES
+
+    mt = export_module.MODEL_TYPES["qwen2_5"]
+    assert {key: mt[key] for key in QWEN2_5_NEUTRAL_NAMES} == QWEN2_5_NEUTRAL_NAMES
+
+
+def test_qwen3_family_artifact_names(export_module):  # pylint: disable=redefined-outer-name
+    """Generated Qwen3 artifacts use family names for every supported size."""
+    qwen3 = export_module.MODEL_TYPES["qwen3"]
+    assert qwen3["onnx_name"] == "qwen3.onnx"
+    assert qwen3["quant_name"] == "qwen3_quant.onnx"
+    assert qwen3["gguf_name"] == "qwen3_gguf.onnx"
+    assert qwen3["model_name"] == "qwen3"
+
+
+def test_parser_interface(export_module,  # pylint: disable=redefined-outer-name
+    tmp_path):
+    """CLI parser defaults and custom overrides wire up correctly."""
+    gguf = tmp_path / "model.gguf"
+    gguf.write_text("")
+
+    args = export_module.build_parser().parse_args(
+        ["--target", "kirin9020", "--model", str(gguf), "--output", "out.msl"]
+    )
+    assert args.target == "kirin9020"
+    assert args.max_length == 1024
+    assert args.chunk_size == 64
+    assert args.quant_type == "q4_0"
+    # --target has a default; the one-click invocation needs only model+output.
+    args = export_module.build_parser().parse_args(
+        ["--model", str(gguf), "--output", "out.msl"]
+    )
+    assert args.target == "kirin9020"
+    assert args.backend_sampling is False
+
+    args = export_module.build_parser().parse_args(
+        [
+            "--target", "kirin9020",
+            "--model", str(gguf),
+            "--output", "out.msl",
+            "--max-length", "2048",
+            "--chunk-size", "256",
+            "--verbose",
+        ]
+    )
+    assert args.max_length == 2048
+    assert args.chunk_size == 256
+    assert args.verbose
+
+    args = export_module.build_parser().parse_args(
+        ["--target", "kirin9030", "--model", str(gguf), "--output", "out.msl"]
+    )
+    assert args.target == "kirin9030"
+    args = export_module.build_parser().parse_args(
+        ["--target", "kirin9030", "--model", str(gguf), "--output", "out.msl", "--backend-sampling"]
+    )
+    assert args.backend_sampling
+
+
+def test_unsupported_target_rejected(export_module,  # pylint: disable=redefined-outer-name
+    tmp_path):
+    """Unknown --target values must be rejected by the parser."""
+    gguf = tmp_path / "model.gguf"
+    gguf.write_text("")
+
+    with pytest.raises(ValueError, match="not supported"):
+        export_module.main(["--target", "foo", "--model", str(gguf), "--output", "out.msl"])
+
+
+def test_detect_model_type_qwen3_vl_nested(export_module,  # pylint: disable=redefined-outer-name
+    tmp_path):
+    """qwen3_vl HF configs carry the layer count in nested text_config."""
+    hf_dir = tmp_path / "qwen3vl_dir"
+    hf_dir.mkdir()
+    (hf_dir / "config.json").write_text(
+        '{"model_type": "qwen3_vl", "text_config": {"num_hidden_layers": 28}}'
+    )
+    assert export_module.detect_model_type(str(hf_dir)) == ("qwen3_vl_embedding", 28)
+
+    (hf_dir / "config.json").write_text(
+        '{"model_type": "qwen3_vl", "text_config": {"num_hidden_layers": 36}}'
+    )
+    with pytest.raises(ValueError, match="unsupported model size"):
+        export_module.detect_model_type(str(hf_dir))
+
+
+@pytest.mark.parametrize("model_kind", ["hf", "gguf"])
+def test_embedding_pipeline_delegates_to_model_helper(export_module, monkeypatch, tmp_path, model_kind):
+    """The CLI passes model metadata and source kind to the model-owned pipeline."""
+    calls = []
+    args = SimpleNamespace(model="model", output="out.msl")
+    monkeypatch.setattr(export_module, "detect_model_kind", lambda _: model_kind)
+    monkeypatch.setattr(export_module, "detect_model_type", lambda _: ("qwen3_vl_embedding", 28))
+
+    def fake_pipeline(*arguments):
+        calls.append(arguments)
+        return args.output
+
+    monkeypatch.setattr(export_module, "run_embedding_pipeline", fake_pipeline)
+    assert export_module.run_pipeline(args, str(tmp_path)) == args.output
+    assert calls == [(args, str(tmp_path), export_module.MODEL_TYPES["qwen3_vl_embedding"], model_kind)]
+
+
+def test_parser_multimodal_options(export_module):  # pylint: disable=redefined-outer-name
+    """--vision-image-size / --mmproj wire up with their defaults."""
+    args = export_module.build_parser().parse_args(
+        ["--model", "m.gguf", "--output", "out.msl"]
+    )
+    assert args.vision_image_size == "256x256"
+    assert parse_vision_image_size(args.vision_image_size) == (256, 256)
+    assert args.mmproj is None
+    assert args.quant_type == "q4_0"
+
+    with pytest.raises(ValueError, match="HxW"):
+        parse_vision_image_size("512")
+
+    args = export_module.build_parser().parse_args(
+        ["--model", "m.gguf", "--output", "out.msl",
+         "--vision-image-size", "448x576", "--mmproj", "mmproj.gguf"]
+    )
+    assert args.vision_image_size == "448x576"
+    assert parse_vision_image_size(args.vision_image_size) == (448, 576)
+    assert args.mmproj == "mmproj.gguf"
+
+    args = export_module.build_parser().parse_args(
+        ["--model", "m.gguf", "--output", "out.msl", "--vision-image-size", "256x1024"]
+    )
+    assert parse_vision_image_size(args.vision_image_size) == (256, 1024)
+    with pytest.raises(ValueError, match="multiples of 64"):
+        parse_vision_image_size("224x448")
+    with pytest.raises(ValueError, match="576"):
+        parse_vision_image_size("640x640")
+    assert parse_vision_image_size("576x576") == (576, 576)
+    with pytest.raises(ValueError):
+        parse_vision_image_size("0x448")
+    with pytest.raises(ValueError):
+        parse_vision_image_size("abc")
+
+
+def test_embedding_omg_command_shape():
+    """The embedding-task omg command drops embedding_weight, adds deepstack."""
+
+    spec = importlib.util.spec_from_file_location(
+        "omc_compiler", str(_EXPORT_DIR / "utils" / "omc_compiler.py")
+    )
+    omc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(omc)
+
+    config = {
+        "vocab_size": 1000, "num_layers": 2, "hidden_size": 64,
+        "num_kv_heads": 2, "num_heads": 4, "head_dim": 16,
+    }
+    cmd = omc.build_omg_command(
+        "m.onnx", "out", config, max_seq_len=64, chunk_sizes=(32,),
+        embedding_quant=None, omg="/fake/omg", input_shapes=embedding_input_shapes({**config, "num_deepstack": 1}, 64),
+    )
+    shape = [part for part in cmd if part.startswith("--input_shape=")][0]
+    assert "embedding_weight" not in shape
+    assert "deepstack_embeds_0:1,-1,64" in shape
+    assert "past_key_1:1,2,64,16" in shape
+    dims = [part for part in cmd if part.startswith("--dynamic_dims=")][0]
+    # prefill gear only (no decode); 5 values per gear = 4 base dynamic dims
+    # (rope x2, embeds, mask) + K=1 deepstack inputs.
+    assert dims == "--dynamic_dims=" + ",".join(["32"] * 5)
+
+    generation_cmd = omc.build_omg_command(
+        "m.onnx", "out", config, max_seq_len=64, chunk_sizes=(32,),
+        embedding_quant=None, omg="/fake/omg",
+    )
+    gen_shape = [part for part in generation_cmd if part.startswith("--input_shape=")][0]
+    assert "embedding_weight:64000" in gen_shape  # fp16: 1000 * 64
+    assert "deepstack_embeds_0" not in gen_shape
+
+
+@pytest.mark.parametrize("layers", [8, 36])
+def test_s16s4_requires_9030(export_module, monkeypatch, tmp_path, layers):  # pylint: disable=redefined-outer-name
+    """Reject unsupported targets before loading an S16S4 model."""
+    monkeypatch.setattr(export_module, "detect_model_kind", lambda _: "hf")
+    monkeypatch.setattr(export_module, "detect_model_type", lambda _: ("qwen3", layers))
+    args = SimpleNamespace(model="unused", target="kirin9020", quant_type="s16s4")
+    with pytest.raises(ValueError, match="kirin9030"):
+        export_module.run_pipeline(args, str(tmp_path))
+
+
+
+@pytest.mark.parametrize("option", ["--quant-type", "--quant_type"])
+@pytest.mark.parametrize("quant_type", ["q4_0", "s16s4"])
+def test_quant_type_option(export_module, option, quant_type):
+    """Both CLI spellings select one of the supported quantization modes."""
+    args = export_module.build_parser().parse_args(
+        ["--model", "model.gguf", "--output", "out.msl", option, quant_type]
+    )
+    assert args.quant_type == quant_type
+
+
+def test_unknown_quant_type_rejected(export_module):
+    """Reject unsupported modes at argument parsing time."""
+    with pytest.raises(SystemExit):
+        export_module.build_parser().parse_args(
+            ["--model", "model.gguf", "--output", "out.msl", "--quant-type", "int8"]
+        )
+
+
+@pytest.mark.parametrize("value", ["q3_0", "W3A16"])
+def test_cli_accepts_q3_aliases(export_module, value):
+    """Canonical name and legacy precision alias select the same preset."""
+    args = export_module.build_parser().parse_args(["--model", "model", "--output", "out", "--quant-type", value])
+    assert args.quant_type is export_module.QuantType.Q3_0
+
+
+def test_cli_rejects_old_q3_name(export_module, capsys):
+    """The old CLI spelling is not an alias and the replacement is suggested."""
+    with pytest.raises(SystemExit):
+        export_module.build_parser().parse_args(["--model", "model", "--output", "out", "--quant-type", "msl_q3_0"])
+    assert "use q3_0 for 3-bit" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("family,layers", [("qwen2_5", 24), ("minicpm", 40)])
+def test_unsupported_model_quant_type(export_module, monkeypatch, tmp_path, family, layers):
+    """Reject S16S4 when the model exporter lacks the shared-weight contract."""
+    monkeypatch.setattr(export_module, "detect_model_kind", lambda _: "hf")
+    monkeypatch.setattr(export_module, "detect_model_type", lambda _: (family, layers))
+    if family == "qwen2_5":
+        monkeypatch.setitem(export_module.MODEL_TYPES[family], "validate_source", lambda *_: None)
+    args = SimpleNamespace(model="unused", target="kirin9030", quant_type="s16s4")
+    with pytest.raises(ValueError, match="not supported by"):
+        export_module.run_pipeline(args, str(tmp_path))
+
+
+@pytest.mark.parametrize("family,target", [("qwen2_5", "kirin9030"), ("qwen3", "kirin9020")])
+def test_q3_rejects_unsupported_target_and_model(export_module, monkeypatch, tmp_path, family, target):
+    """Reject unsupported Q3 combinations before running the exporter."""
+    monkeypatch.setattr(export_module, "detect_model_kind", lambda _: "hf")
+    monkeypatch.setattr(export_module, "detect_model_type", lambda _: (family, 24))
+    monkeypatch.setitem(export_module.MODEL_TYPES[family], "validate_source", lambda *_: None)
+    args = SimpleNamespace(model="model", quant_type="q3_0", target=target)
+    with pytest.raises(ValueError, match="supported"):
+        export_module.run_pipeline(args, str(tmp_path))
+
+
+def test_export_cli_has_no_gguf_output_mode(export_module):
+    """GGUF production is upstream quantization, not part of model export."""
+    parser = export_module.build_parser()
+    assert "--output-format" not in parser.format_help()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--model", "model", "--output", "out",
+                           "--output-format", "gguf"])

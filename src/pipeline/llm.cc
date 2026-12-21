@@ -1,0 +1,456 @@
+/**
+ * Copyright 2026 Huawei Technologies Co., Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * @file inference_engine.cpp
+ * @brief Internal engine implementing the LLM-API.md public C API.
+ *
+ * State machine: CREATED → READY → GENERATING → READY.
+ * Streaming (MSLLMStreamGenerate) blocks on the caller's thread and invokes
+ * a callback per token.
+ *
+ * Buffer contract: caller pre-allocates; BUFFER_TOO_SMALL on overflow.
+ */
+
+#include "llm/llm.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "../llm_types_internal.h"
+#include "manifest/model_manifest.h"
+#include "manifest/msl_package_reader.h"
+#include "pipeline/model_instance.h"
+#include "tokenizer/tokenizer.h"
+#include "sampler/sampler.h"
+#include "sampler/sampler_npu.h"
+#include "backend/common/backend.h"
+#include "include/securec.h"
+#include "pipeline/engine_internal.h"
+// Internal Engine
+
+namespace {
+
+using mslite_llm::pipeline::BuildEngine;
+using mslite_llm::pipeline::EngineState;
+using mslite_llm::pipeline::InternalEngine;
+using mslite_llm::pipeline::SetError;
+using mslite_llm::pipeline::ToPublicStatus;
+
+// Defaults applied when the caller leaves generation knobs at their zero
+// value (see ToInternalGenConfig).
+constexpr int kDefaultMaxNewTokens = 256;
+
+// ─── Config conversion ──────────────────────────────────────────────────────
+
+MSLlmGenerateConfig ToInternalGenConfig(const MSLLMGenerationConfig &c) {
+  MSLlmGenerateConfig gc = {};
+  gc.max_new_tokens = c.max_new_tokens > 0 ? c.max_new_tokens : kDefaultMaxNewTokens;
+  gc.temperature = c.do_sample ? c.temperature : 0.0f;
+  gc.top_k = c.top_k;
+  gc.top_p = c.top_p;
+  gc.repetition_penalty = c.repetition_penalty;
+  gc.seed = c.seed;
+  gc.override_sampler = 1;
+  return gc;
+}
+
+// ─── Helpers ────────────────────────────────────────────────────────────────
+
+int32_t GetMaxSeqLen(const InternalEngine *e) {
+  if (e->model && e->model->IsLoaded()) {
+    return e->model->GetContextLimit();
+  }
+  return 0;
+}
+
+bool IsEosToken(int32_t token_id, const InternalEngine *e) { return e->tokenizer->IsStopTokenId(token_id); }
+
+// ─── Generation loop helper ─────────────────────────────────────────────────
+
+struct GenContext {
+  InternalEngine *engine;
+  bool is_first_step;
+};
+
+/// Run one forward step: prefill on the first call, decode on subsequent calls.
+/// Returns false on error.
+bool StepForward(GenContext *ctx, const std::vector<int32_t> &token_ids, int32_t position,
+                 mslite_llm::BackendOutput *output, const mslite_llm::SamplingParams *sampling) {
+  auto *model = ctx->engine->model.get();
+  if (model == nullptr || output == nullptr) {
+    return false;
+  }
+
+  // Build position_ids
+  std::vector<int32_t> position_ids(token_ids.size());
+  for (size_t i = 0; i < token_ids.size(); ++i) {
+    position_ids[i] = position + static_cast<int32_t>(i);
+  }
+
+  mslite_llm::BackendExecutionPhase phase;
+  if (ctx->is_first_step) {
+    phase = mslite_llm::BackendExecutionPhase::kPrefill;
+    ctx->is_first_step = false;
+  } else {
+    phase = mslite_llm::BackendExecutionPhase::kDecode;
+  }
+
+  auto status = model->Execute(token_ids, position_ids, phase, output, sampling);
+  return status == MSLLM_SUCCESS;
+}
+
+void FinishGeneration(InternalEngine *e) {
+  std::lock_guard<std::mutex> lock(e->engine_mutex);
+  e->state.store(EngineState::Value::kReady);
+}
+
+MSLLMStatus PrepareGeneration(InternalEngine *e, const char *prompt, std::vector<int32_t> *input_ids,
+                              MSLLMGenerationConfig *cfg) {
+  {
+    std::lock_guard<std::mutex> lock(e->engine_mutex);
+    if (e->state.load() != EngineState::Value::kReady) {
+      if (e->state.load() == EngineState::Value::kGenerating) return kMSLLM_ERROR_BUSY;
+      return kMSLLM_ERROR_INVALID_ARGS;
+    }
+    if (!e->model || !e->tokenizer || !e->sampler || !e->model->IsLoaded()) {
+      return kMSLLM_ERROR_INVALID_ARGS;
+    }
+    e->state.store(EngineState::Value::kGenerating);
+    e->abort_flag.store(false);
+  }
+  {
+    std::lock_guard<std::mutex> lock(e->config_mutex);
+    *cfg = e->gen_config;
+  }
+  e->sampler->ApplyConfigOverrides(ToInternalGenConfig(*cfg));
+  *input_ids = e->tokenizer->Encode(prompt);
+  if (input_ids->empty()) {
+    FinishGeneration(e);
+    return kMSLLM_ERROR_INVALID_ARGS;
+  }
+  const int32_t max_seq_len = GetMaxSeqLen(e);
+  if (max_seq_len > 0 && static_cast<int32_t>(input_ids->size()) >= max_seq_len) {
+    FinishGeneration(e);
+    return kMSLLM_ERROR_CONTEXT_OVERFLOW;
+  }
+  if (e->model->ResetGenerationState() != MSLLM_SUCCESS) {
+    FinishGeneration(e);
+    return kMSLLM_ERROR_INFERENCE;
+  }
+  e->sampler->Reset();
+  return kMSLLM_SUCCESS;
+}
+
+MSLLMFinishReason GenerationLimit(int32_t max_new, int32_t generated_count, int32_t max_seq_len, int32_t position) {
+  // Zero means no explicit output cap; an explicit cap wins over context.
+  if (max_new > 0 && generated_count >= max_new) return kMSLLM_FINISHED_BY_MAX_OUTPUT_LENGTH;
+  if (max_seq_len > 0 && position + 1 >= max_seq_len) return kMSLLM_FINISHED_BY_MAX_CONTEXT_LENGTH;
+  return kMSLLM_RUNNING;
+}
+
+struct GenerationOutcome {
+  MSLLMStatus status = kMSLLM_SUCCESS;
+  MSLLMFinishReason reason = kMSLLM_FINISHED_BY_EOS;
+  bool emitted_token = false;
+};
+
+// A generation task owns the prefill/decode and sampling sequence. The token
+// observer may collect ids or deliver text without changing that sequence.
+GenerationOutcome RunGeneration(InternalEngine *e, const std::vector<int32_t> &input_ids, int32_t max_new,
+                                const std::atomic<bool> *cancel, const std::function<void(int32_t)> &on_token) {
+  GenContext ctx{e, true};
+  mslite_llm::SamplerNpu sampler_npu(e->backend_sampling);
+  mslite_llm::BackendOutput backend_output;
+  const int32_t vocab_size = e->model->GetWeights().vocab_size;
+  const mslite_llm::SamplingParams *step_sampling = sampler_npu.PrepareStep(*e->sampler);
+  if (!StepForward(&ctx, input_ids, 0, &backend_output, step_sampling)) {
+    return {kMSLLM_ERROR_INFERENCE, kMSLLM_FINISHED_BY_ERROR};
+  }
+  int32_t token_id = 0;
+  if (!sampler_npu.PickToken(*e->sampler, backend_output, vocab_size, &token_id)) {
+    return {kMSLLM_ERROR_INFERENCE, kMSLLM_FINISHED_BY_ERROR};
+  }
+  sampler_npu.RecordToken(token_id);
+  int32_t position = static_cast<int32_t>(input_ids.size());
+  int32_t generated_count = 1;
+  const int32_t max_seq_len = GetMaxSeqLen(e);
+  bool emitted_token = false;
+  while (!IsEosToken(token_id, e)) {
+    emitted_token = true;
+    on_token(token_id);
+    if (cancel != nullptr && cancel->load()) {
+      return {kMSLLM_SUCCESS, kMSLLM_STOPPED_BY_USER, emitted_token};
+    }
+    const auto limit = GenerationLimit(max_new, generated_count, max_seq_len, position);
+    if (limit != kMSLLM_RUNNING) {
+      return {kMSLLM_SUCCESS, limit, emitted_token};
+    }
+    std::vector<int32_t> single_token = {token_id};
+    step_sampling = sampler_npu.PrepareStep(*e->sampler);
+    if (!StepForward(&ctx, single_token, position, &backend_output, step_sampling)) {
+      return {kMSLLM_ERROR_INFERENCE, kMSLLM_FINISHED_BY_ERROR, emitted_token};
+    }
+    if (!sampler_npu.PickToken(*e->sampler, backend_output, vocab_size, &token_id)) {
+      return {kMSLLM_ERROR_INFERENCE, kMSLLM_FINISHED_BY_ERROR, emitted_token};
+    }
+    sampler_npu.RecordToken(token_id);
+    ++position;
+    ++generated_count;
+  }
+  return {kMSLLM_SUCCESS, kMSLLM_FINISHED_BY_EOS, emitted_token};
+}
+
+MSLLMStatus GenerateText(InternalEngine *e, const std::vector<int32_t> &input_ids, int32_t max_new,
+                         std::string *output) {
+  std::vector<int32_t> generated_ids;
+  const auto result = RunGeneration(e, input_ids, max_new, nullptr,
+                                    [&generated_ids](int32_t token_id) { generated_ids.push_back(token_id); });
+  if (result.status == kMSLLM_SUCCESS && !generated_ids.empty()) {
+    *output = e->tokenizer->Decode(generated_ids);
+  }
+  return result.status;
+}
+
+MSLLMStatus GenerateStream(InternalEngine *e, const std::vector<int32_t> &input_ids, int32_t max_new,
+                           MSLLMStreamCallback callback, void *user_data) {
+  const auto result = RunGeneration(e, input_ids, max_new, &e->abort_flag, [e, callback, user_data](int32_t token_id) {
+    const std::string delta = e->tokenizer->DecodeIncremental(token_id);
+    callback(delta.c_str(), kMSLLM_RUNNING, user_data);
+  });
+  if (result.status != kMSLLM_SUCCESS && !result.emitted_token) {
+    callback(nullptr, kMSLLM_FINISHED_BY_ERROR, user_data);
+    return result.status;
+  }
+  // Flush buffered incomplete UTF-8 before the terminal callback (#17).
+  std::string tail = e->tokenizer->FlushDecode();
+  if (!tail.empty()) callback(tail.c_str(), kMSLLM_RUNNING, user_data);
+  callback(nullptr, result.reason, user_data);
+  // Once a token was delivered, the legacy streaming API reports a later
+  // decode failure through the terminal callback rather than its status.
+  return kMSLLM_SUCCESS;
+}
+
+}  // namespace
+
+using mslite_llm::pipeline::BuildEngine;
+using mslite_llm::pipeline::EngineState;
+using mslite_llm::pipeline::InternalEngine;
+using mslite_llm::pipeline::SetError;
+using mslite_llm::pipeline::ToPublicStatus;
+
+// Public C API Implementation
+
+extern "C" {
+MSLLMModelHandle MSLLMCreateModel(void) {
+  auto *e = new InternalEngine();
+  // Set sensible defaults
+  e->gen_config.max_new_tokens = kDefaultMaxNewTokens;
+  e->gen_config.do_sample = false;
+  e->gen_config.temperature = 1.0f;
+  e->gen_config.top_k = 1;
+  e->gen_config.top_p = 1.0f;
+  e->gen_config.repetition_penalty = 1.0f;
+  e->gen_config.add_generation_prompt = false;
+  return reinterpret_cast<MSLLMModelHandle>(e);
+}
+
+MSLLMStatus MSLLMDestroyModel(MSLLMModelHandle *llm_model) {
+  if (llm_model == nullptr || *llm_model == nullptr) return kMSLLM_ERROR_INVALID_ARGS;
+  auto *e = reinterpret_cast<InternalEngine *>(*llm_model);
+  if (e->task != mslite_llm::pipeline::EngineTask::kGeneration) return kMSLLM_ERROR_INVALID_ARGS;
+
+  // Refuse to destroy while a generation is in-flight. Caller sequence:
+  // Abort -> wait for StreamGenerate to return -> Destroy.
+  if (e->state.load() == EngineState::Value::kGenerating) return kMSLLM_ERROR_BUSY;
+
+  delete e;
+  *llm_model = nullptr;
+  return kMSLLM_SUCCESS;
+}
+
+MSLLMStatus MSLLMBuildModel(MSLLMModelHandle model, const char *path) {
+  return BuildEngine(reinterpret_cast<InternalEngine *>(model), path, mslite_llm::pipeline::EngineTask::kGeneration);
+}
+
+MSLLMStatus MSLLMSetGenerationConfig(MSLLMModelHandle llm_model, const MSLLMGenerationConfig config) {
+  if (llm_model == nullptr) return kMSLLM_ERROR_INVALID_ARGS;
+  auto *e = reinterpret_cast<InternalEngine *>(llm_model);
+  if (e->task != mslite_llm::pipeline::EngineTask::kGeneration) return kMSLLM_ERROR_INVALID_ARGS;
+
+  // Boundary validation (#3/#4/#5/#6): only the parameters actually used by
+  // the sampling strategy are validated (whitelist); out-of-range values are
+  // rejected and the caller's previous config is preserved on rejection.
+  // max_new_tokens: -1 and 0 both mean "no explicit output cap" (#3).
+  if (config.max_new_tokens < -1) {
+    return kMSLLM_ERROR_INVALID_ARGS;
+  }
+  if (config.seed < 0) {
+    return kMSLLM_ERROR_INVALID_ARGS;
+  }
+  // repetition_penalty applies to both strategies (sampler applies it before
+  // sampling); negatives (and NaN — the comparison form rejects both) are
+  // invalid, 0 falls back to 1.0 in the normalization below.
+  if (!(config.repetition_penalty >= 0.0f)) {
+    return kMSLLM_ERROR_INVALID_ARGS;
+  }
+  if (config.do_sample) {
+    // do_sample=true consumes temperature/top_k/top_p; do_sample=false
+    // (greedy) ignores them, so they are not validated then (#5).
+    if (config.temperature < 0.0f || config.temperature > 2.0f || config.top_k < 0 || config.top_p < 0.0f ||
+        config.top_p > 1.0f) {
+      return kMSLLM_ERROR_INVALID_ARGS;
+    }
+  }
+
+  auto normalized_config = config;
+  if (normalized_config.repetition_penalty == 0.0f) {
+    normalized_config.repetition_penalty = 1.0f;
+  }
+
+  std::lock_guard<std::mutex> lock(e->config_mutex);
+  if (e->state.load() == EngineState::Value::kGenerating) return kMSLLM_ERROR_BUSY;
+
+  e->gen_config = normalized_config;
+  return kMSLLM_SUCCESS;
+}
+
+MSLLMStatus MSLLMGetGenerationConfig(MSLLMModelHandle llm_model, MSLLMGenerationConfig *config) {
+  if (llm_model == nullptr || config == nullptr) return kMSLLM_ERROR_INVALID_ARGS;
+  auto *e = reinterpret_cast<InternalEngine *>(llm_model);
+  if (e->task != mslite_llm::pipeline::EngineTask::kGeneration) return kMSLLM_ERROR_INVALID_ARGS;
+
+  std::lock_guard<std::mutex> lock(e->config_mutex);
+  *config = e->gen_config;
+  return kMSLLM_SUCCESS;
+}
+
+MSLLMStatus MSLLMApplyChatTemplate(MSLLMModelHandle llm_model, const MSLLMChatMessage *messages, int num_messages,
+                                   char *generated_prompt, int prompt_size) {
+  if (llm_model == nullptr || messages == nullptr || num_messages <= 0 || generated_prompt == nullptr ||
+      prompt_size <= 0) {
+    return kMSLLM_ERROR_INVALID_ARGS;
+  }
+  auto *e = reinterpret_cast<InternalEngine *>(llm_model);
+  if (e->task != mslite_llm::pipeline::EngineTask::kGeneration) return kMSLLM_ERROR_INVALID_ARGS;
+
+  std::vector<MSLlmChatMessage> msgs;
+  msgs.reserve(static_cast<size_t>(num_messages));
+  for (int i = 0; i < num_messages; ++i) {
+    if (messages[i].content == nullptr) return kMSLLM_ERROR_INVALID_ARGS;  // #10
+    if (messages[i].role != MSLLM_ROLE_SYSTEM && messages[i].role != MSLLM_ROLE_USER &&
+        messages[i].role != MSLLM_ROLE_ASSISTANT) {
+      return kMSLLM_ERROR_INVALID_ARGS;
+    }
+    MSLlmChatMessage m;
+    m.role = static_cast<MSLlmChatRole>(messages[i].role);
+    m.content = messages[i].content;
+    msgs.push_back(m);
+  }
+
+  // D9: during a generation the template interface reports BUSY, regardless
+  // of resource availability.
+  {
+    std::lock_guard<std::mutex> lock(e->engine_mutex);
+    if (e->state.load() == EngineState::Value::kGenerating) return kMSLLM_ERROR_BUSY;
+  }
+
+  if (!e->tokenizer) return kMSLLM_ERROR_NOT_SUPPORTED;
+
+  // Template-less packages are rejected: the runtime has no builtin renderer
+  // The template is pinned at export time.
+  if (!e->tokenizer->HasChatTemplate()) {
+    return kMSLLM_ERROR_MODEL_LOAD;
+  }
+
+  bool add_generation_prompt = false;
+  {
+    std::lock_guard<std::mutex> lock(e->config_mutex);
+    add_generation_prompt = e->gen_config.add_generation_prompt;
+  }
+  std::string rendered = e->tokenizer->ApplyChatTemplate(msgs, add_generation_prompt);
+  int64_t needed = static_cast<int64_t>(rendered.size()) + 1;
+  if (needed < 0 || static_cast<size_t>(needed) > static_cast<size_t>(prompt_size)) {
+    return kMSLLM_ERROR_BUFFER_TOO_SMALL;
+  }
+
+  if (memcpy_s(generated_prompt, static_cast<size_t>(prompt_size), rendered.c_str(), static_cast<size_t>(needed)) !=
+      EOK) {
+    return kMSLLM_ERROR_BUFFER_TOO_SMALL;
+  }
+  return kMSLLM_SUCCESS;
+}
+
+MSLLMStatus MSLLMGenerate(MSLLMModelHandle llm_model, const char *prompt, char *generated_text, int text_size) {
+  if (llm_model == nullptr || prompt == nullptr || generated_text == nullptr || text_size <= 0) {
+    return kMSLLM_ERROR_INVALID_ARGS;
+  }
+  auto *e = reinterpret_cast<InternalEngine *>(llm_model);
+  if (e->task != mslite_llm::pipeline::EngineTask::kGeneration) return kMSLLM_ERROR_INVALID_ARGS;
+
+  std::vector<int32_t> input_ids;
+  MSLLMGenerationConfig cfg = {};
+  auto status = PrepareGeneration(e, prompt, &input_ids, &cfg);
+  if (status != kMSLLM_SUCCESS) return status;
+  std::string output;
+  status = GenerateText(e, input_ids, cfg.max_new_tokens, &output);
+  FinishGeneration(e);
+  if (status != kMSLLM_SUCCESS) {
+    return status;
+  }
+  int64_t needed = static_cast<int64_t>(output.size()) + 1;
+  if (needed < 0 || static_cast<size_t>(needed) > static_cast<size_t>(text_size)) return kMSLLM_ERROR_BUFFER_TOO_SMALL;
+  if (memcpy_s(generated_text, static_cast<size_t>(text_size), output.c_str(), static_cast<size_t>(needed)) != EOK) {
+    return kMSLLM_ERROR_BUFFER_TOO_SMALL;
+  }
+  return kMSLLM_SUCCESS;
+}
+
+MSLLMStatus MSLLMStreamGenerate(MSLLMModelHandle llm_model, const char *prompt, MSLLMStreamCallback callback,
+                                void *user_data) {
+  if (llm_model == nullptr || prompt == nullptr || callback == nullptr) {
+    return kMSLLM_ERROR_INVALID_ARGS;
+  }
+  auto *e = reinterpret_cast<InternalEngine *>(llm_model);
+  if (e->task != mslite_llm::pipeline::EngineTask::kGeneration) return kMSLLM_ERROR_INVALID_ARGS;
+
+  std::vector<int32_t> input_ids;
+  MSLLMGenerationConfig cfg = {};
+  auto status = PrepareGeneration(e, prompt, &input_ids, &cfg);
+  if (status != kMSLLM_SUCCESS) return status;
+  status = GenerateStream(e, input_ids, cfg.max_new_tokens, callback, user_data);
+  FinishGeneration(e);
+  return status;
+}
+
+MSLLMStatus MSLLMAbort(MSLLMModelHandle llm_model) {
+  if (llm_model == nullptr) return kMSLLM_ERROR_INVALID_ARGS;
+  auto *e = reinterpret_cast<InternalEngine *>(llm_model);
+  if (e->task != mslite_llm::pipeline::EngineTask::kGeneration) return kMSLLM_ERROR_INVALID_ARGS;
+
+  // Only affect an in-flight streaming generation; otherwise no-op (#13).
+  if (e->state.load() == EngineState::Value::kGenerating) {
+    e->abort_flag.store(true);
+  }
+  return kMSLLM_SUCCESS;
+}
+
+}  // extern "C"

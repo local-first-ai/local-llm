@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-llm"
+dynamic = ["version"]
+description = "local-llm export toolchain (HF/GGUF -> single-file .msl)"
+requires-python = ">=3.9"
+# transformers >= 4.57: the GGUF skeleton path uses the 4.57 ``gguf_file=``
+# kwarg.  The forward logic lives in standalone NNRT wrappers (``models/_base``
+# + per-model subclasses) that only touch stable public transformers APIs
+# (AutoModelForCausalLM / AutoConfig / submodule attribute refs), so there is
+# no monkey-patch coupling to a single transformers minor anymore.
+dependencies = [
+    "mslite_llm_ops==0.1.0",
+    "torch>=2.0",
+    "transformers>=4.57,<5",
+    "onnx>=1.16",
+    "onnxslim>=0.1.96",
+    "gguf==0.17.1",
+    "numpy",
+    "safetensors",
+    "tqdm",
+    "accelerate",
+]
+
+[project.scripts]
+local-llm-quantize-gguf = "local_llm_quant.gguf_quant:main"
+local-llm-export = "local_llm_export:main"
+
+[tool.setuptools]
+packages = [
+    "utils",
+    "models",
+    "models._base",
+    "models.qwen2_5",
+    "models.qwen3",
+    "models.qwen3_vl_embedding",
+    "models.minicpm",
+    "local_llm_quant",
+]
+py-modules = ["local_llm_export"]
+
+[tool.setuptools.package-dir]
+"" = "."
+local_llm_quant = "../quant"
+
+[tool.setuptools.dynamic]
+version = {file = ["version.txt"]}

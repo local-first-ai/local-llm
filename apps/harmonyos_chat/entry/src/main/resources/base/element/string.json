@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Private, offline chat with naibao"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Offline chat"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "naibao"
+    },
+    {
+      "name": "microphone_reason",
+      "value": "Transcribe speech on this device when you tap Mic."
+    }
+  ]
+}
